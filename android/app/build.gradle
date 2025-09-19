@@ -110,6 +110,10 @@ android {
 dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
+    
+    // Basic UVC Camera support (using built-in Android USB APIs)
+    // implementation 'com.serenegiant:common:8.10.0'
+    // implementation 'com.serenegiant:libuvccamera:2.1.0'
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")

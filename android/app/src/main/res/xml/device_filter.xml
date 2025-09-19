@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB Video Class devices -->
+    <usb-device class="14" />
+    
+    <!-- Common UVC camera vendors -->
+    <usb-device vendor-id="1133" /> <!-- Logitech -->
+    <usb-device vendor-id="1452" /> <!-- Apple -->
+    <usb-device vendor-id="1118" /> <!-- Microsoft -->
+    <usb-device vendor-id="2821" /> <!-- ASUSTek -->
+    <usb-device vendor-id="1bcf" /> <!-- Sunplus Innovation Technology -->
+</resources>

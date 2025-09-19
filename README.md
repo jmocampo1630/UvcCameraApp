@@ -1,3 +1,25 @@
+# UvcCameraApp
+
+A simple React Native app for Android to display video from a UVC (USB Video Class) camera via OTG. Minimal UI: video preview and start/stop button.
+
+## How to Run
+1. Connect a UVC camera to your Android device via OTG.
+2. Start an Android emulator or connect a device.
+3. In the project directory, run:
+   ```
+   npx react-native run-android
+   ```
+
+## Features
+- Video preview from UVC camera
+- Start/Stop stream button
+
+## Note
+- UVC camera support requires native modules. This app will use a community package for UVC camera access.
+- For real devices only (not supported on emulators).
+
+---
+
 This is a new [**React Native**](https://reactnative.dev) project, bootstrapped using [`@react-native-community/cli`](https://github.com/react-native-community/cli).
 
 # Getting Started
