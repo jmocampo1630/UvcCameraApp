@@ -30,6 +30,7 @@ import com.facebook.react.modules.core.DeviceEventManagerModule;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Arrays;
 
 public class UvcCameraModule extends ReactContextBaseJavaModule {
     private static final String TAG = "UvcCameraModule";
@@ -46,6 +47,7 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
     private UsbEndpoint usbEndpoint;
     private Thread videoCaptureThread;
     private int errorCount = 0;
+    private int actualInterfaceId = -1; // Store the actual interface ID where endpoint was found
     
     public UvcCameraModule(ReactApplicationContext reactContext) {
         super(reactContext);
@@ -143,7 +145,7 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                      ", subclass=" + intf.getInterfaceSubclass() + 
                      ", protocol=" + intf.getInterfaceProtocol() +
                      ", endpoints=" + intf.getEndpointCount());
-                
+               
                 // Look for UVC Video Streaming interface (class=14, subclass=2)
                 if (intf.getInterfaceClass() == 14 && intf.getInterfaceSubclass() == 2) {
                     usbInterface = intf;
@@ -180,48 +182,17 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                 Log.d(TAG, "Setting up video format for streaming interface");
                 setupVideoFormat();
                 
+                // Try different alternate settings to activate the video endpoint
+                if (!tryAlternateSettings()) {
+                    Log.w(TAG, "Could not activate video streaming through alternate settings");
+                }
+                
                 // Check endpoints again after format setup
-                // Check all alternate settings for the Video Streaming interface
-                UsbInterface videoStreamingInterface = usbDevice.getInterface(1);
-                Log.d(TAG, "Video Streaming interface has " + videoStreamingInterface.getAlternateSetting() + " alternate settings");
-                
-                // Try different alternate settings to find one with bulk endpoints
-                UsbEndpoint bulkEndpoint = null;
-                for (int alt = 0; alt < 8; alt++) {  // Try several alternate settings
-                    try {
-                        Log.d(TAG, "Trying alternate setting " + alt);
-                        if (usbConnection.setInterface(videoStreamingInterface)) {
-                            // Check endpoints in this alternate setting
-                            for (int i = 0; i < videoStreamingInterface.getEndpointCount(); i++) {
-                                UsbEndpoint ep = videoStreamingInterface.getEndpoint(i);
-                                Log.d(TAG, "Alt " + alt + " endpoint " + i + ": type=" + ep.getType() + 
-                                     ", direction=" + ep.getDirection() + ", size=" + ep.getMaxPacketSize());
-                                
-                                if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK && 
-                                    ep.getDirection() == UsbConstants.USB_DIR_IN) {
-                                    bulkEndpoint = ep;
-                                    Log.d(TAG, "Found bulk IN endpoint in alternate setting " + alt);
-                                    break;
-                                }
-                            }
-                            if (bulkEndpoint != null) break;
-                        }
-                    } catch (Exception e) {
-                        Log.d(TAG, "Error trying alternate setting " + alt + ": " + e.getMessage());
-                    }
-                }
-                
-                if (bulkEndpoint != null) {
-                    usbEndpoint = bulkEndpoint;
-                    usbInterface = videoStreamingInterface;
-                    Log.d(TAG, "Using bulk endpoint from Video Streaming interface");
-                } else {
-                    Log.d(TAG, "No bulk endpoints found, continuing with existing approach");
-                }
                 for (int i = 0; i < usbInterface.getEndpointCount(); i++) {
                     UsbEndpoint endpoint = usbInterface.getEndpoint(i);
                     Log.d(TAG, "Post-setup Endpoint " + i + ": type=" + endpoint.getType() + 
                          ", direction=" + endpoint.getDirection() + 
+                         ", address=0x" + Integer.toHexString(endpoint.getAddress()) +
                          ", maxPacketSize=" + endpoint.getMaxPacketSize());
                 }
             }
@@ -235,14 +206,21 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                      ", address=0x" + Integer.toHexString(endpoint.getAddress()) +
                      ", maxPacketSize=" + endpoint.getMaxPacketSize());
                 
-                // Prioritize ISOCHRONOUS (type=1) or BULK (type=2) endpoints for video
-                if ((endpoint.getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC || 
+                // Look specifically for endpoint address 130 (0x82) as specified in camera info
+                if (endpoint.getAddress() == 130 || endpoint.getAddress() == 0x82) {
+                    usbEndpoint = endpoint;
+                    Log.d(TAG, "Found target endpoint 130 (0x82) at index " + i);
+                    break;
+                }
+                
+                // Fallback: Prioritize ISOCHRONOUS (type=1) or BULK (type=2) endpoints for video
+                if (usbEndpoint == null &&
+                    (endpoint.getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC || 
                      endpoint.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) &&
                     endpoint.getDirection() == UsbConstants.USB_DIR_IN &&
                     endpoint.getMaxPacketSize() > 64) { // Reasonable size for video
                     usbEndpoint = endpoint;
-                    Log.d(TAG, "Selected video endpoint " + i + " for streaming");
-                    break;
+                    Log.d(TAG, "Selected fallback video endpoint " + i + " for streaming");
                 }
             }
             
@@ -277,7 +255,9 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                                 if (usbConnection.claimInterface(intf, true)) {
                                     usbInterface = intf;
                                     usbEndpoint = ep;
+                                    actualInterfaceId = i; // Store the actual interface index
                                     Log.d(TAG, "Using alternative interface " + i + " endpoint " + j);
+                                    Log.d(TAG, "Updated usbInterface to ID: " + actualInterfaceId + " (intf.getId()=" + intf.getId() + ")");
                                     break;
                                 }
                             }
@@ -294,29 +274,24 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
             
             Log.d(TAG, "UVC Camera connection established successfully");
             Log.d(TAG, "Endpoint: " + usbEndpoint.getAddress() + ", maxPacketSize: " + usbEndpoint.getMaxPacketSize());
+            Log.d(TAG, "Final interface used: " + usbInterface.getId() + " (class=" + usbInterface.getInterfaceClass() + 
+                 ", subclass=" + usbInterface.getInterfaceSubclass() + ", endpoints=" + usbInterface.getEndpointCount() + ")");
             
             // Try starting without streaming command first
             Log.d(TAG, "Attempting to start streaming without control command");
             
-            // Try Camera2 API as alternative approach
-            if (tryCamera2Approach()) {
-                Log.d(TAG, "Camera2 API approach successful");
+            // Start with YUY2 optimized capture since that's the primary format for this camera
+            if (startYuy2OptimizedCapture()) {
+                Log.d(TAG, "YUY2 optimized capture started successfully");
                 isStreaming = true;
                 errorCount = 0;
                 sendEvent("onStreamingStarted", null);
-                promise.resolve("UVC Camera streaming started via Camera2 API");
+                promise.resolve("UVC Camera streaming started with YUY2 format");
                 return;
             }
-            
-            isStreaming = true;
-            errorCount = 0; // Reset error count for new streaming session
-            
-            // Try streaming from all available interfaces systematically
-            startMultiInterfaceCapture();
-            
-            // Emit event to React Native
-            sendEvent("onStreamingStarted", null);
-            promise.resolve("UVC Camera streaming started - trying all interfaces");
+
+            Log.w(TAG, "YUY2 optimized capture failed, stopping");
+            promise.reject("STREAMING_ERROR", "Failed to start YUY2 capture");
             
         } catch (Exception e) {
             Log.e(TAG, "Error starting camera stream", e);
@@ -468,7 +443,7 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                                     0xA1, // bmRequestType (Class, Interface, Device-to-host)
                                     0x81, // bRequest (GET_CUR)
                                     0x0100, // wValue (VS_COMMIT_CONTROL)
-                                    usbInterface.getId(), // wIndex
+                                    actualInterfaceId >= 0 ? actualInterfaceId : usbInterface.getId(), // wIndex - use correct interface
                                     frameRequest, // buffer
                                     frameRequest.length, // length
                                     1000 // timeout
@@ -547,81 +522,31 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
     
     private void setupVideoFormat() {
         try {
-            Log.d(TAG, "Setting up MJPEG format for FaceCam 1000X based on device info");
+            Log.d(TAG, "Setting up video format for OTG camera (VID:1112, PID:28815)");
             
-            // UVC Video Probe and Commit Controls using actual device capabilities
-            byte[] commitData = new byte[26]; // UVC 1.1 videoCommitControl structure
+            // Try both YUY2 (uncompressed) and MJPEG formats
+            boolean formatSetupSuccess = false;
             
-            // bmHint - fixed
-            commitData[0] = 0x01;
-            commitData[1] = 0x00;
+            // First try YUY2 format (index 1) as it's often more reliable
+            if (setupSpecificFormat(1, 1, 614400, "YUY2 640x480")) {
+                formatSetupSuccess = true;
+                Log.d(TAG, "YUY2 format setup successful");
+            }
             
-            // bFormatIndex (2 = MJPEG format from device info)
-            commitData[2] = 0x02;
+            // If YUY2 failed, try MJPEG format (index 2)
+            if (!formatSetupSuccess && setupSpecificFormat(2, 1, 921600, "MJPEG 640x480")) {
+                formatSetupSuccess = true;
+                Log.d(TAG, "MJPEG format setup successful");
+            }
             
-            // bFrameIndex (1 = 640x480 resolution from device info)
-            commitData[3] = 0x01;
+            // Try smaller resolution if 640x480 failed
+            if (!formatSetupSuccess && setupSpecificFormat(1, 4, 153600, "YUY2 320x240")) {
+                formatSetupSuccess = true;
+                Log.d(TAG, "YUY2 320x240 format setup successful");
+            }
             
-            // dwFrameInterval (333333 = 30fps from device info frameDescriptors)
-            commitData[4] = (byte) 0x15;
-            commitData[5] = (byte) 0x16;
-            commitData[6] = (byte) 0x05;
-            commitData[7] = (byte) 0x00;
-            
-            // dwMaxVideoFrameSize (921600 bytes for 640x480 MJPEG from device info)
-            commitData[8] = (byte) 0x00;
-            commitData[9] = (byte) 0x10;
-            commitData[10] = (byte) 0x0E;
-            commitData[11] = (byte) 0x00;
-            
-            // dwMaxPayloadTransferSize (use max from device: 5120 from interface 2)
-            commitData[12] = (byte) 0x00;
-            commitData[13] = (byte) 0x14;
-            commitData[14] = (byte) 0x00;
-            commitData[15] = (byte) 0x00;
-            
-            Log.d(TAG, "Using MJPEG format: 640x480@30fps, maxFrameSize=921600, endpointAddr=130");
-            
-            // First, send PROBE control to negotiate format
-            Log.d(TAG, "Sending PROBE control");
-            int probeResult = usbConnection.controlTransfer(
-                0x21, // bmRequestType (Class, Interface, Host to Device)
-                0x01, // bRequest (SET_CUR)
-                0x0100, // wValue (VS_PROBE_CONTROL << 8)
-                1, // wIndex (video streaming interface index from device info)
-                commitData,
-                commitData.length,
-                1000 // timeout
-            );
-            
-            Log.d(TAG, "PROBE result: " + probeResult);
-            
-            if (probeResult >= 0) {
-                // Small delay for camera processing
-                Thread.sleep(50);
-                
-                // Then send COMMIT control to confirm format
-                Log.d(TAG, "Sending COMMIT control");
-                int commitResult = usbConnection.controlTransfer(
-                    0x21, // bmRequestType (Class, Interface, Host to Device)
-                    0x01, // bRequest (SET_CUR)
-                    0x0200, // wValue (VS_COMMIT_CONTROL << 8)
-                    1, // wIndex (video streaming interface index)
-                    commitData,
-                    commitData.length,
-                    1000 // timeout
-                );
-                
-                Log.d(TAG, "COMMIT result: " + commitResult);
-                
-                if (commitResult >= 0) {
-                    Log.d(TAG, "Video format setup successful - MJPEG 640x480@30fps");
-                    Thread.sleep(100); // Allow camera to configure
-                } else {
-                    Log.w(TAG, "COMMIT failed with result: " + commitResult);
-                }
-            } else {
-                Log.w(TAG, "PROBE failed with result: " + probeResult);
+            if (!formatSetupSuccess) {
+                Log.w(TAG, "All format setup attempts failed, will try raw streaming");
             }
             
         } catch (Exception e) {
@@ -629,50 +554,210 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
         }
     }
     
-    private boolean sendStreamingCommand(boolean start) {
-        // UVC Streaming control - VS_COMMIT_CONTROL
-        byte[] data = new byte[26];
-        
-        if (start) {
-            // Enable streaming
-            data[2] = 1; // bFrameIndex
-            data[3] = 0;
-            data[4] = 0x15; // dwFrameInterval (333333 for 30fps)
-            data[5] = 0x16;
-            data[6] = 0x05;
-            data[7] = 0x00;
-        } else {
-            // Disable streaming - all zeros
-        }
-        
-        // Find the Video Control interface (class=14, subclass=1)
-        UsbInterface videoControlInterface = null;
-        for (int i = 0; i < usbDevice.getInterfaceCount(); i++) {
-            UsbInterface intf = usbDevice.getInterface(i);
-            if (intf.getInterfaceClass() == 14 && intf.getInterfaceSubclass() == 1) {
-                videoControlInterface = intf;
-                break;
+    private boolean setupSpecificFormat(int formatIndex, int frameIndex, int maxFrameSize, String formatName) {
+        try {
+            Log.d(TAG, "Trying " + formatName + " format (formatIdx:" + formatIndex + ", frameIdx:" + frameIndex + ")");
+            
+            // UVC Video Probe and Commit Controls
+            byte[] commitData = new byte[26]; // UVC 1.1 videoCommitControl structure
+            
+            // bmHint - request format negotiation
+            commitData[0] = 0x01;
+            commitData[1] = 0x00;
+            
+            // bFormatIndex 
+            commitData[2] = (byte) formatIndex;
+            
+            // bFrameIndex
+            commitData[3] = (byte) frameIndex;
+            
+            // dwFrameInterval (333333 = 30fps)
+            commitData[4] = (byte) 0x15;
+            commitData[5] = (byte) 0x16;
+            commitData[6] = (byte) 0x05;
+            commitData[7] = (byte) 0x00;
+            
+            // dwMaxVideoFrameSize
+            commitData[8] = (byte) (maxFrameSize & 0xFF);
+            commitData[9] = (byte) ((maxFrameSize >> 8) & 0xFF);
+            commitData[10] = (byte) ((maxFrameSize >> 16) & 0xFF);
+            commitData[11] = (byte) ((maxFrameSize >> 24) & 0xFF);
+            
+            // dwMaxPayloadTransferSize (use endpoint max packet size)
+            int maxPayload = 512; // Conservative default
+            commitData[12] = (byte) (maxPayload & 0xFF);
+            commitData[13] = (byte) ((maxPayload >> 8) & 0xFF);
+            commitData[14] = (byte) ((maxPayload >> 16) & 0xFF);
+            commitData[15] = (byte) ((maxPayload >> 24) & 0xFF);
+            
+            // Send PROBE control to negotiate format
+            Log.d(TAG, "Sending PROBE control for " + formatName);
+            int probeResult = usbConnection.controlTransfer(
+                0x21, // bmRequestType (Class, Interface, Host to Device)
+                0x01, // bRequest (SET_CUR)
+                0x0100, // wValue (VS_PROBE_CONTROL << 8)
+                1, // wIndex (video streaming interface index = 1)
+                commitData,
+                commitData.length,
+                2000 // longer timeout
+            );
+            
+            Log.d(TAG, "PROBE result for " + formatName + ": " + probeResult);
+            
+            if (probeResult >= 0) {
+                // Get the negotiated parameters back
+                byte[] response = new byte[26];
+                int getResult = usbConnection.controlTransfer(
+                    0xA1, // bmRequestType (Class, Interface, Device to Host)
+                    0x81, // bRequest (GET_CUR)
+                    0x0100, // wValue (VS_PROBE_CONTROL << 8)
+                    1, // wIndex
+                    response,
+                    response.length,
+                    1000
+                );
+                
+                if (getResult >= 0) {
+                    Log.d(TAG, "Camera accepted " + formatName + " format");
+                    
+                    // Send COMMIT control to confirm format
+                    Thread.sleep(50);
+                    Log.d(TAG, "Sending COMMIT control for " + formatName);
+                    int commitResult = usbConnection.controlTransfer(
+                        0x21, // bmRequestType (Class, Interface, Host to Device)
+                        0x01, // bRequest (SET_CUR)
+                        0x0200, // wValue (VS_COMMIT_CONTROL << 8)
+                        1, // wIndex
+                        commitData,
+                        commitData.length,
+                        2000
+                    );
+                    
+                    Log.d(TAG, "COMMIT result for " + formatName + ": " + commitResult);
+                    
+                    if (commitResult >= 0) {
+                        Log.d(TAG, formatName + " format committed successfully");
+                        Thread.sleep(100); // Allow camera to configure
+                        return true;
+                    }
+                }
             }
-        }
-        
-        if (videoControlInterface == null) {
-            Log.e(TAG, "Could not find Video Control interface");
+            
+            return false;
+            
+        } catch (Exception e) {
+            Log.e(TAG, "Error setting up " + formatName + " format", e);
             return false;
         }
-        
-        // Send VS_COMMIT_CONTROL to the Video Streaming interface (Interface 1)
-        int result = usbConnection.controlTransfer(
-            0x21, // bmRequestType (Class, Interface, Host-to-device)  
-            0x02, // bRequest (SET_CUR)
-            0x0200, // wValue (VS_COMMIT_CONTROL << 8)
-            1, // wIndex (Video Streaming interface number - Interface 1)
-            data, // data
-            data.length, // wLength
-            5000 // timeout
-        );
-        
-        Log.d(TAG, "Streaming command result: " + result);
-        return result >= 0;
+    }
+    
+    private boolean sendStreamingCommand(boolean start) {
+        try {
+            // UVC Streaming control - VS_COMMIT_CONTROL
+            byte[] data = new byte[26];
+            
+            if (start) {
+                // Enable streaming with negotiated format parameters
+                data[0] = 0x01; // bmHint
+                data[1] = 0x00;
+                data[2] = 0x01; // bFormatIndex (YUY2)
+                data[3] = 0x01; // bFrameIndex (640x480)
+                data[4] = 0x15; // dwFrameInterval (333333 for 30fps)
+                data[5] = 0x16;
+                data[6] = 0x05;
+                data[7] = 0x00;
+                // dwMaxVideoFrameSize (614400 for 640x480 YUY2)
+                data[8] = 0x00;
+                data[9] = 0x60;
+                data[10] = 0x09;
+                data[11] = 0x00;
+                // dwMaxPayloadTransferSize
+                data[12] = 0x00;
+                data[13] = 0x14;
+                data[14] = 0x00;
+                data[15] = 0x00;
+            } else {
+                // Disable streaming - all zeros
+                Arrays.fill(data, (byte) 0);
+            }
+            
+            // Use the interface where we found the endpoint (Interface 2 in your case)
+            UsbInterface targetInterface = null;
+            
+            // If we have the interface where the endpoint was found, use that
+            if (usbInterface != null && actualInterfaceId >= 0) {
+                targetInterface = usbInterface;
+                Log.d(TAG, "Using interface " + actualInterfaceId + " where endpoint was found (stored ID)");
+                Log.d(TAG, "usbInterface object details: class=" + usbInterface.getInterfaceClass() + 
+                     ", subclass=" + usbInterface.getInterfaceSubclass() + ", endpoints=" + usbInterface.getEndpointCount());
+            } else {
+                // Fallback to standard video streaming interface
+                UsbInterface videoStreamingInterface = usbDevice.getInterface(1);
+                if (videoStreamingInterface != null && videoStreamingInterface.getInterfaceClass() == 14 && 
+                    videoStreamingInterface.getInterfaceSubclass() == 2) {
+                    targetInterface = videoStreamingInterface;
+                    Log.d(TAG, "Using fallback video streaming interface 1");
+                }
+            }
+            
+            if (targetInterface == null) {
+                Log.e(TAG, "Could not find Video Streaming interface for control command");
+                return false;
+            }
+            
+            // Send VS_COMMIT_CONTROL to the correct interface
+            int result = usbConnection.controlTransfer(
+                0x21, // bmRequestType (Class, Interface, Host-to-device)  
+                0x01, // bRequest (SET_CUR)
+                0x0200, // wValue (VS_COMMIT_CONTROL << 8)
+                actualInterfaceId >= 0 ? actualInterfaceId : targetInterface.getId(), // Use stored interface ID
+                data, // data
+                data.length, // wLength
+                5000 // timeout
+            );
+            
+            int usedInterfaceId = actualInterfaceId >= 0 ? actualInterfaceId : targetInterface.getId();
+            Log.d(TAG, "Streaming command result: " + result + " (interface: " + usedInterfaceId + ")");
+            
+            // If first attempt failed, try with different control requests
+            if (result < 0) {
+                Log.d(TAG, "Trying alternative streaming command (PROBE)");
+                result = usbConnection.controlTransfer(
+                    0x21, // bmRequestType
+                    0x01, // bRequest (SET_CUR)
+                    0x0100, // wValue (VS_PROBE_CONTROL << 8) - try probe instead
+                    targetInterface.getId(), // wIndex
+                    data,
+                    data.length,
+                    5000
+                );
+                Log.d(TAG, "Alternative streaming command result: " + result);
+            }
+            
+            // Also try sending to the video control interface as some cameras need it
+            if (result < 0) {
+                Log.d(TAG, "Trying streaming command on video control interface");
+                UsbInterface videoControlInterface = usbDevice.getInterface(0); // Interface 0 is control
+                if (videoControlInterface != null) {
+                    result = usbConnection.controlTransfer(
+                        0x21, // bmRequestType
+                        0x01, // bRequest (SET_CUR)  
+                        0x0200, // wValue (VS_COMMIT_CONTROL << 8)
+                        1, // wIndex (video streaming interface number - standard is 1)
+                        data,
+                        data.length,
+                        5000
+                    );
+                    Log.d(TAG, "Control interface streaming command result: " + result);
+                }
+            }
+            
+            return result >= 0;
+            
+        } catch (Exception e) {
+            Log.e(TAG, "Error sending streaming command", e);
+            return false;
+        }
     }
     
     @ReactMethod
@@ -748,9 +833,10 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
     
     private boolean processVideoFrame(byte[] buffer, int length) {
         try {
-            // FaceCam 1000X supports MJPEG format - look for JPEG frame structure
+            // Process different video formats based on your camera's capabilities
             if (length > 10) {
-                // MJPEG frames start with JPEG SOI marker (0xFF 0xD8)
+                
+                // Check for MJPEG format (starts with JPEG SOI marker 0xFF 0xD8)
                 if ((buffer[0] & 0xFF) == 0xFF && (buffer[1] & 0xFF) == 0xD8) {
                     Log.d(TAG, "Found MJPEG SOI marker, frame length: " + length);
                     
@@ -768,9 +854,8 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                     if (foundEOI) {
                         Log.d(TAG, "Complete MJPEG frame found, size: " + eoi_pos);
                         
-                        // Validate frame size matches expected range from device info
-                        // FaceCam 1000X MJPEG 640x480 should be around 921600 max
-                        if (eoi_pos > 1000 && eoi_pos <= 921600) {
+                        // Validate frame size is reasonable for MJPEG
+                        if (eoi_pos > 1000 && eoi_pos <= 2764800) { // Max for 1280x720 MJPEG
                             sendFrameToView(buffer, eoi_pos);
                             return true;
                         } else {
@@ -778,7 +863,7 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                         }
                     } else {
                         Log.d(TAG, "MJPEG frame incomplete - no EOI marker found");
-                        // Still try to send partial frame - some decoders can handle it
+                        // Still try to send partial frame for testing
                         if (length > 5000) {
                             sendFrameToView(buffer, length);
                             return true;
@@ -786,24 +871,69 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                     }
                 }
                 
-                // Check for UVC payload header (12-byte header typical for FaceCam)
-                // UVC payload header usually starts with header length in first byte
-                else if (buffer[0] == 0x0C || buffer[0] == 0x02) {
+                // Check for YUY2 uncompressed format (your camera's primary format)
+                // Expected frame sizes for YUY2 (16 bits per pixel):
+                // 640x480 = 614400 bytes
+                // 640x360 = 460800 bytes  
+                // 352x288 = 202752 bytes
+                // 320x240 = 153600 bytes
+                // 176x144 = 50688 bytes
+                // 160x120 = 38400 bytes
+                // 1280x720 = 1843200 bytes
+                else if (length == 614400 || length == 460800 || length == 202752 || 
+                         length == 153600 || length == 50688 || length == 38400 || 
+                         length == 1843200) {
+                    Log.d(TAG, "YUY2 frame detected, exact size match: " + length + " bytes");
+                    sendFrameToView(buffer, length);
+                    return true;
+                }
+                
+                // Check for approximate YUY2 sizes (allowing some header/padding)
+                else if ((length > 614000 && length < 615000) ||  // 640x480 range
+                         (length > 460000 && length < 461000) ||  // 640x360 range
+                         (length > 202000 && length < 203000) ||  // 352x288 range
+                         (length > 153000 && length < 154000) ||  // 320x240 range
+                         (length > 50000 && length < 51000) ||    // 176x144 range
+                         (length > 38000 && length < 39000) ||    // 160x120 range
+                         (length > 1840000 && length < 1845000)) { // 1280x720 range
+                    Log.d(TAG, "Probable YUY2 frame (with headers), length: " + length);
+                    sendFrameToView(buffer, length);
+                    return true;
+                }
+                
+                // Check for UVC payload header (common in UVC cameras)
+                else if (length > 12 && (buffer[0] == 0x0C || buffer[0] == 0x02 || (buffer[0] & 0x0F) <= 12)) {
                     Log.d(TAG, "Found UVC payload header, processing payload");
                     
                     int headerLength = buffer[0] & 0x0F;
                     if (headerLength > 0 && headerLength < length) {
-                        // Check for MJPEG data after UVC header
                         int dataStart = headerLength;
-                        if (dataStart + 2 < length &&
-                            (buffer[dataStart] & 0xFF) == 0xFF && 
-                            (buffer[dataStart + 1] & 0xFF) == 0xD8) {
+                        int payloadSize = length - dataStart;
+                        
+                        // Check if payload after header matches expected sizes
+                        if (payloadSize == 614400 || payloadSize == 460800 || payloadSize == 153600 ||
+                            (payloadSize > 612000 && payloadSize < 616000)) { // YUY2 with tolerance
+                            
+                            Log.d(TAG, "YUY2 data found after UVC header at offset " + dataStart + ", size: " + payloadSize);
+                            
+                            // Create new buffer without UVC header
+                            byte[] frameData = new byte[payloadSize];
+                            System.arraycopy(buffer, dataStart, frameData, 0, payloadSize);
+                            
+                            sendFrameToView(frameData, frameData.length);
+                            return true;
+                        }
+                        
+                        // Check for MJPEG after UVC header
+                        else if (dataStart + 2 < length &&
+                                (buffer[dataStart] & 0xFF) == 0xFF && 
+                                (buffer[dataStart + 1] & 0xFF) == 0xD8) {
                             
                             Log.d(TAG, "MJPEG data found after UVC header at offset " + dataStart);
                             
                             // Create new buffer without UVC header
-                            byte[] frameData = new byte[length - dataStart];
-                            System.arraycopy(buffer, dataStart, frameData, 0, length - dataStart);
+                            byte[] frameData = new byte[payloadSize];
+                            System.arraycopy(buffer, dataStart, frameData, 0, payloadSize);
                             
                             sendFrameToView(frameData, frameData.length);
                             return true;
@@ -811,17 +941,17 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
                     }
                 }
                 
-                // Check for YUY2 uncompressed format (16 bits per pixel)
-                // Expected frame size for 640x480 YUY2: 614400 bytes
-                else if (length == 614400 || (length > 600000 && length < 620000)) {
-                    Log.d(TAG, "Possible YUY2 frame data, length: " + length);
-                    sendFrameToView(buffer, length);
-                    return true;
-                }
-                
-                // Any significant data chunk that might be video
-                else if (length > 10000) {
+                // Any significant data chunk that might be video (for debugging)
+                else if (length > 50000) {
                     Log.d(TAG, "Large data chunk received: " + length + " bytes, trying to process");
+                    
+                    // Log first 16 bytes for debugging
+                    StringBuilder hex = new StringBuilder();
+                    for (int i = 0; i < Math.min(16, length); i++) {
+                        hex.append(String.format("%02X ", buffer[i] & 0xFF));
+                    }
+                    Log.d(TAG, "Data starts with: " + hex.toString());
+                    
                     sendFrameToView(buffer, length);
                     return true;
                 }
@@ -1099,7 +1229,8 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
     
     private boolean tryInterfaceForVideoData(UsbInterface testInterface, int interfaceIndex) {
         Log.d(TAG, "Testing interface " + interfaceIndex + " for video data...");
-        
+        Log.d(TAG, "  asdasdas: " + testInterface);
+        Log.d(TAG, "  Endpoints: " + testInterface.getEndpointCount());
         if (testInterface.getEndpointCount() == 0) {
             Log.d(TAG, "Interface " + interfaceIndex + " has no endpoints, skipping");
             return false;
@@ -1280,5 +1411,292 @@ public class UvcCameraModule extends ReactContextBaseJavaModule {
         }
         
         Log.d(TAG, "Continuous capture ended. Total frames: " + frameCount);
+    }
+    
+    private boolean startYuy2OptimizedCapture() {
+        try {
+            Log.d(TAG, "Starting YUY2 optimized capture for OTG camera");
+            
+            if (usbEndpoint == null) {
+                Log.e(TAG, "No endpoint available for YUY2 capture");
+                return false;
+            }
+            
+            // Send streaming start command
+            if (!sendStreamingCommand(true)) {
+                Log.w(TAG, "Streaming command failed, trying without it");
+            } else {
+                Log.d(TAG, "Streaming command sent successfully");
+                Thread.sleep(200); // Give camera time to start
+            }
+            
+            videoCaptureThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Log.d(TAG, "YUY2 capture thread started");
+                    
+                    // Expected YUY2 frame sizes for your camera
+                    final int[] expectedSizes = {614400, 460800, 202752, 153600, 50688, 38400, 1843200};
+                    
+                    // Use endpoint-specific buffer sizing
+                    int packetSize = usbEndpoint.getMaxPacketSize();
+                    int bufferSize = Math.max(packetSize * 32, 65536); // Large buffer for YUY2
+                    byte[] readBuffer = new byte[bufferSize];
+                    byte[] frameBuffer = new byte[1843200]; // Max frame size (1280x720 YUY2)
+                    int frameSize = 0;
+                    
+                    Log.d(TAG, "YUY2 capture configured: packetSize=" + packetSize + ", bufferSize=" + bufferSize);
+                    Log.d(TAG, "Target endpoint: 0x" + Integer.toHexString(usbEndpoint.getAddress()));
+                    
+                    int frameCount = 0;
+                    long lastFrameTime = System.currentTimeMillis();
+                    long lastLogTime = System.currentTimeMillis();
+                    int totalBytesRead = 0;
+                    
+                    while (isStreaming && !Thread.currentThread().isInterrupted()) {
+                        try {
+                            // Read from UVC camera
+                            int bytesRead = usbConnection.bulkTransfer(usbEndpoint, readBuffer, readBuffer.length, 50);
+                            
+                            if (bytesRead > 0) {
+                                totalBytesRead += bytesRead;
+                                
+                                // Reset error count on successful read
+                                errorCount = 0;
+                                
+                                // Log first few successful reads
+                                if (frameCount < 5) {
+                                    Log.d(TAG, "SUCCESS: Read " + bytesRead + " bytes from endpoint 0x" + 
+                                         Integer.toHexString(usbEndpoint.getAddress()));
+                                }
+                                
+                                // Accumulate data into frame buffer
+                                if (frameSize + bytesRead <= frameBuffer.length) {
+                                    System.arraycopy(readBuffer, 0, frameBuffer, frameSize, bytesRead);
+                                    frameSize += bytesRead;
+                                    
+                                    // Check if we have a complete frame
+                                    boolean isCompleteFrame = false;
+                                    for (int expectedSize : expectedSizes) {
+                                        if (frameSize == expectedSize) {
+                                            isCompleteFrame = true;
+                                            break;
+                                        }
+                                    }
+                                    
+                                    // Also check for frames with UVC headers
+                                    if (!isCompleteFrame && frameSize > 12) {
+                                        // Remove potential UVC header and check size
+                                        for (int headerSize = 2; headerSize <= 12; headerSize++) {
+                                            int payloadSize = frameSize - headerSize;
+                                            for (int expectedSize : expectedSizes) {
+                                                if (payloadSize == expectedSize) {
+                                                    // Found complete frame with header
+                                                    isCompleteFrame = true;
+                                                    
+                                                    // Create frame without header
+                                                    byte[] cleanFrame = new byte[payloadSize];
+                                                    System.arraycopy(frameBuffer, headerSize, cleanFrame, 0, payloadSize);
+                                                    
+                                                    frameCount++;
+                                                    long currentTime = System.currentTimeMillis();
+                                                    
+                                                    Log.d(TAG, "YUY2 frame #" + frameCount + ": " + payloadSize + " bytes" +
+                                                         " (fps: " + String.format("%.1f", 1000.0 / Math.max(1, currentTime - lastFrameTime)) + ")");
+                                                    lastFrameTime = currentTime;
+                                                    
+                                                    sendVideoFrameEvent(cleanFrame, payloadSize);
+                                                    frameSize = 0; // Reset for next frame
+                                                    break;
+                                                }
+                                            }
+                                            if (isCompleteFrame) break;
+                                        }
+                                    }
+                                    
+                                    // Handle complete frame without header
+                                    if (isCompleteFrame && frameSize > 0) {
+                                        frameCount++;
+                                        long currentTime = System.currentTimeMillis();
+                                        
+                                        Log.d(TAG, "YUY2 frame #" + frameCount + ": " + frameSize + " bytes" +
+                                             " (fps: " + String.format("%.1f", 1000.0 / Math.max(1, currentTime - lastFrameTime)) + ")");
+                                        lastFrameTime = currentTime;
+                                        
+                                        sendVideoFrameEvent(frameBuffer, frameSize);
+                                        frameSize = 0; // Reset for next frame
+                                    }
+                                    
+                                    // Prevent buffer overflow
+                                    if (frameSize > frameBuffer.length * 0.9) {
+                                        Log.w(TAG, "Frame buffer near full (" + frameSize + "), resetting");
+                                        frameSize = 0;
+                                    }
+                                    
+                                } else {
+                                    Log.w(TAG, "Frame buffer overflow, resetting");
+                                    frameSize = 0;
+                                }
+                                
+                                errorCount = 0;
+                                
+                                // Periodic logging
+                                long currentTime = System.currentTimeMillis();
+                                if (currentTime - lastLogTime > 5000) {
+                                    double dataRate = (totalBytesRead / 1024.0) / ((currentTime - lastLogTime) / 1000.0);
+                                    Log.d(TAG, "YUY2 capture stats: " + frameCount + " frames, " + 
+                                         String.format("%.1f", dataRate) + " KB/s");
+                                    lastLogTime = currentTime;
+                                    totalBytesRead = 0;
+                                }
+                                
+                            } else if (bytesRead == 0) {
+                                // No data available
+                                Thread.sleep(1);
+                                
+                            } else {
+                                // Error reading - log the specific error
+                                errorCount++;
+                                if (errorCount <= 10 || errorCount % 100 == 0) {
+                                    Log.w(TAG, "USB read error " + errorCount + ": bytesRead=" + bytesRead + 
+                                         " (endpoint=0x" + Integer.toHexString(usbEndpoint.getAddress()) + 
+                                         ", interface=" + actualInterfaceId + ")");
+                                }
+                                
+                                if (errorCount > 500) {
+                                    Log.e(TAG, "Too many YUY2 read errors, stopping");
+                                    Log.e(TAG, "Final error analysis:");
+                                    Log.e(TAG, "  - Endpoint: 0x" + Integer.toHexString(usbEndpoint.getAddress()));
+                                    Log.e(TAG, "  - Interface: " + actualInterfaceId);
+                                    Log.e(TAG, "  - Max packet size: " + usbEndpoint.getMaxPacketSize());
+                                    Log.e(TAG, "  - Buffer size: " + readBuffer.length);
+                                    Log.e(TAG, "  - Connection valid: " + (usbConnection != null));
+                                    Log.e(TAG, "  - Interface claimed: " + (usbInterface != null));
+                                    break;
+                                }
+                                Thread.sleep(5);
+                            }
+                            
+                        } catch (InterruptedException e) {
+                            Log.d(TAG, "YUY2 capture interrupted");
+                            break;
+                        } catch (Exception e) {
+                            Log.e(TAG, "YUY2 capture error: " + e.getMessage());
+                            errorCount++;
+                            
+                            if (errorCount > 100) {
+                                Log.e(TAG, "Fatal YUY2 errors, stopping");
+                                break;
+                            }
+                            
+                            try {
+                                Thread.sleep(100);
+                            } catch (InterruptedException ie) {
+                                break;
+                            }
+                        }
+                    }
+                    
+                    Log.d(TAG, "YUY2 capture ended. Total frames: " + frameCount);
+                }
+            });
+            
+            videoCaptureThread.start();
+            return true;
+            
+        } catch (Exception e) {
+            Log.e(TAG, "Error starting YUY2 capture", e);
+            return false;
+        }
+    }
+    
+    private boolean tryAlternateSettings() {
+        try {
+            Log.d(TAG, "Trying alternate settings for video streaming interface");
+            
+            // UVC cameras often need alternate setting > 0 to activate video endpoints
+            for (int altSetting = 1; altSetting <= 8; altSetting++) {
+                try {
+                    Log.d(TAG, "Trying alternate setting " + altSetting);
+                    
+                    // Try to set alternate interface
+                    int result = usbConnection.controlTransfer(
+                        0x01, // bmRequestType (Standard, Interface, Host to Device)
+                        0x0B, // bRequest (SET_INTERFACE)
+                        altSetting, // wValue (alternate setting)
+                        actualInterfaceId >= 0 ? actualInterfaceId : usbInterface.getId(), // wIndex - use correct interface
+                        null, // no data
+                        0, // data length
+                        1000 // timeout
+                    );
+                    
+                    if (result >= 0) {
+                        Log.d(TAG, "Successfully set alternate setting " + altSetting);
+                        
+                        // Small delay for interface to configure
+                        Thread.sleep(100);
+                        
+                        // Re-claim interface after setting alternate
+                        usbConnection.releaseInterface(usbInterface);
+                        if (usbConnection.claimInterface(usbInterface, true)) {
+                            
+                            // IMPORTANT: Get a fresh interface reference to see the new endpoints
+                            UsbInterface freshInterface = usbDevice.getInterface(actualInterfaceId >= 0 ? actualInterfaceId : usbInterface.getId());
+                            int endpointCount = freshInterface.getEndpointCount();
+                            
+                            Log.d(TAG, "Alt setting " + altSetting + " now has " + endpointCount + " endpoints");
+                            
+                            // Check each endpoint in the fresh interface
+                            for (int i = 0; i < endpointCount; i++) {
+                                UsbEndpoint ep = freshInterface.getEndpoint(i);
+                                Log.d(TAG, "Alt " + altSetting + " endpoint " + i + ": type=" + ep.getType() + 
+                                     ", direction=" + ep.getDirection() + ", addr=0x" + Integer.toHexString(ep.getAddress()) +
+                                     ", size=" + ep.getMaxPacketSize());
+                                
+                                // Look for our target endpoint 130 (0x82)
+                                if ((ep.getAddress() == 130 || ep.getAddress() == 0x82) && 
+                                    ep.getDirection() == UsbConstants.USB_DIR_IN && 
+                                    ep.getMaxPacketSize() > 0) {
+                                    usbEndpoint = ep;
+                                    usbInterface = freshInterface; // Update to fresh interface
+                                    Log.d(TAG, "Found target endpoint 130 in alternate setting " + altSetting);
+                                    return true;
+                                }
+                                
+                                // Also accept any IN endpoint with reasonable size as backup
+                                if (usbEndpoint == null && 
+                                    ep.getDirection() == UsbConstants.USB_DIR_IN && 
+                                    ep.getMaxPacketSize() > 512) {
+                                    usbEndpoint = ep;
+                                    usbInterface = freshInterface; // Update to fresh interface
+                                    Log.d(TAG, "Found backup endpoint in alternate setting " + altSetting + 
+                                         ": addr=0x" + Integer.toHexString(ep.getAddress()) + ", size=" + ep.getMaxPacketSize());
+                                }
+                            }
+                            
+                            // Return true if we found any endpoints in this alternate setting
+                            if (endpointCount > 0) {
+                                Log.d(TAG, "Alternate setting " + altSetting + " activated with " + endpointCount + " endpoints");
+                                return true;
+                            }
+                        } else {
+                            Log.w(TAG, "Could not re-claim interface after setting alternate " + altSetting);
+                        }
+                    } else {
+                        Log.d(TAG, "Failed to set alternate setting " + altSetting + ", result: " + result);
+                    }
+                    
+                } catch (Exception e) {
+                    Log.d(TAG, "Error with alternate setting " + altSetting + ": " + e.getMessage());
+                }
+            }
+            
+            Log.d(TAG, "No suitable alternate settings found on Interface 1, checking if Interface 2 is better");
+            return false;
+            
+        } catch (Exception e) {
+            Log.e(TAG, "Error trying alternate settings", e);
+            return false;
+        }
     }
 }

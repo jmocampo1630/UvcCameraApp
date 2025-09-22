@@ -98,6 +98,8 @@ function AppContent() {
         // Array format
         devices = result.uvcDevices;
       }
+      console.log('UVC devices found:', devices);
+      
       
       if (devices.length > 0) {
         setUvcDevices(devices);

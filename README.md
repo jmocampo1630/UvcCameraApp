@@ -1,22 +1,107 @@
-# UvcCameraApp
+# UVC Camera App
 
-A simple React Native app for Android to display video from a UVC (USB Video Class) camera via OTG. Minimal UI: video preview and start/stop button.
+A React Native app for connecting and streaming video from UVC (USB Video Class) cameras on Android devices using custom native implementation.
 
-## How to Run
-1. Connect a UVC camera to your Android device via OTG.
-2. Start an Android emulator or connect a device.
-3. In the project directory, run:
+## 🚀 Quick Start
+
+### Prerequisites
+- Node.js (>=20)
+- Android SDK
+- React Native development environment
+- Android device with USB OTG support
+
+### Running the App
+
+1. **Install dependencies:**
+   ```bash
+   npm install
    ```
+
+2. **Connect your Android device:**
+   ```bash
+   # Via USB
+   adb devices
+   
+   # Or via WiFi (after USB connection)
+   adb tcpip 5555
+   adb connect <DEVICE_IP>:5555
+   ```
+
+3. **Run the app:**
+   ```bash
+   # USB connection
    npx react-native run-android
+   
+   # WiFi connection
+   npx react-native run-android --device "<DEVICE_IP>:5555"
    ```
 
-## Features
-- Video preview from UVC camera
-- Start/Stop stream button
+## 📹 Adding UVC Camera Devices
 
-## Note
-- UVC camera support requires native modules. This app will use a community package for UVC camera access.
-- For real devices only (not supported on emulators).
+### Hardware Setup
+1. Connect UVC camera to Android device using **USB-C to USB-A OTG adapter**
+2. Ensure your Android device supports USB OTG (most modern devices do)
+
+### Supported Cameras
+This app uses **custom UVC implementation** and should work with most UVC-compatible cameras:
+
+- **Tested:** FaceCam 1000X (VID: 1112, PID: 28815)
+- **Formats:** MJPEG, YUY2 (uncompressed)
+- **Resolutions:** 640x480, 1280x720, and others
+- **Frame rates:** 30fps, 25fps, 15fps
+
+### App Usage
+1. **Launch the app** - Should auto-detect connected UVC cameras
+2. **Grant USB permissions** when prompted
+3. **Select camera** from dropdown (if multiple devices)
+4. **Tap "Start Streaming"** to begin video capture
+5. **Tap "Stop Streaming"** to end session
+
+### Troubleshooting
+
+**Camera not detected:**
+- Check USB OTG adapter connection
+- Try different USB port/adapter
+- Restart app after connecting camera
+- Check Android USB Host support
+
+**Permission denied:**
+- Grant USB device permissions in system dialog
+- Check app has camera permissions
+- Try disconnecting/reconnecting camera
+
+**No video stream:**
+- Check camera format compatibility (MJPEG recommended)
+- Verify camera works with other apps
+- Check device logs: `adb logcat -s UvcCameraModule`
+
+## 🔧 Technical Details
+
+### Architecture
+- **React Native 0.81.1** - Main framework
+- **Custom Native Modules** - Direct Android USB Host API integration
+- **No external UVC libraries** - Pure Android implementation
+
+### Key Files
+- `UvcCameraModule.java` - Core UVC camera logic
+- `UvcCameraView.java` - Video display component
+- `App.tsx` - Main React Native interface
+
+## 📱 Building APK
+
+```bash
+cd android
+./gradlew assembleDebug
+```
+
+APK location: `android/app/build/outputs/apk/debug/app-debug.apk`
+
+## 🐛 Debug Logging
+
+Monitor real-time logs:
+```bash
+adb logcat -s UvcCameraModule:D ReactNativeJS:D
+```
 
 ---
 
